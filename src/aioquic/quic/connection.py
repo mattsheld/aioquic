@@ -15,8 +15,8 @@ from typing import (
     Sequence,
     Set,
 )
-
 from .. import tls
+from .mls_context import MlsContext
 from ..buffer import (
     UINT_VAR_MAX,
     UINT_VAR_MAX_SIZE,
@@ -283,9 +283,9 @@ class QuicConnection:
                 raise ValueError("Cannot set `token_handler` for a server")
             if configuration.token != b"":
                 raise ValueError("Cannot set `configuration.token` for a server")
-            if configuration.certificate is None:
+            if configuration.certificate is None and not configuration.use_mls: # Only check for certificates when use_mls false
                 raise ValueError("SSL certificate is required for a server")
-            if configuration.private_key is None:
+            if configuration.private_key is None and not configuration.use_mls: # Only check for private key when use_mls false
                 raise ValueError("SSL private key is required for a server")
             if original_destination_connection_id is None:
                 raise ValueError(
@@ -1791,47 +1791,58 @@ class QuicConnection:
         self._session_ticket_handler(session_ticket)
 
     def _initialize(self, peer_cid: bytes) -> None:
+        # self.tls can hold either MlsContext or tls.Context
+        self.tls: Any
+
+        # Branch to MLS
+        if self.configuration.use_mls:
+            self.tls = MlsContext(is_client=self._is_client, alpn_protocols=self._configuration.alpn_protocols)
+        
+
         # TLS
-        self.tls = tls.Context(
-            alpn_protocols=self._configuration.alpn_protocols,
-            cadata=self._configuration.cadata,
-            cafile=self._configuration.cafile,
-            capath=self._configuration.capath,
-            cipher_suites=self.configuration.cipher_suites,
-            is_client=self._is_client,
-            logger=self._logger,
-            max_early_data=None if self._is_client else MAX_EARLY_DATA,
-            server_name=self._configuration.server_name,
-            verify_mode=self._configuration.verify_mode,
-        )
-        self.tls.certificate = self._configuration.certificate
-        self.tls.certificate_chain = self._configuration.certificate_chain
-        self.tls.certificate_private_key = self._configuration.private_key
-        self.tls.handshake_extensions = [
-            (
-                tls.ExtensionType.QUIC_TRANSPORT_PARAMETERS,
-                self._serialize_transport_parameters(),
+        else:
+            self.tls = tls.Context(
+                alpn_protocols=self._configuration.alpn_protocols,
+                cadata=self._configuration.cadata,
+                cafile=self._configuration.cafile,
+                capath=self._configuration.capath,
+                cipher_suites=self.configuration.cipher_suites,
+                is_client=self._is_client,
+                logger=self._logger,
+                max_early_data=None if self._is_client else MAX_EARLY_DATA,
+                server_name=self._configuration.server_name,
+                verify_mode=self._configuration.verify_mode,
             )
-        ]
+            self.tls.certificate = self._configuration.certificate
+            self.tls.certificate_chain = self._configuration.certificate_chain
+            self.tls.certificate_private_key = self._configuration.private_key
 
-        # TLS session resumption
-        session_ticket = self._configuration.session_ticket
-        if (
-            self._is_client
-            and session_ticket is not None
-            and session_ticket.is_valid
-            and session_ticket.server_name == self._configuration.server_name
-        ):
-            self.tls.session_ticket = self._configuration.session_ticket
+            # TLS session resumption
+            session_ticket = self._configuration.session_ticket
+            if (
+                self._is_client
+                and session_ticket is not None
+                and session_ticket.is_valid
+                and session_ticket.server_name == self._configuration.server_name
+            ):
+                self.tls.session_ticket = self._configuration.session_ticket
 
-            # parse saved QUIC transport parameters - for 0-RTT
-            if session_ticket.max_early_data_size == MAX_EARLY_DATA:
-                for ext_type, ext_data in session_ticket.other_extensions:
-                    if ext_type == tls.ExtensionType.QUIC_TRANSPORT_PARAMETERS:
-                        self._parse_transport_parameters(
-                            ext_data, from_session_ticket=True
-                        )
-                        break
+                # parse saved QUIC transport parameters - for 0-RTT
+                if session_ticket.max_early_data_size == MAX_EARLY_DATA:
+                    for ext_type, ext_data in session_ticket.other_extensions:
+                        if ext_type == tls.ExtensionType.QUIC_TRANSPORT_PARAMETERS:
+                            self._parse_transport_parameters(
+                                ext_data, from_session_ticket=True
+                            )
+                            break
+
+        # Shared by TLS and MLS
+        self.tls.handshake_extensions = [
+                    (
+                        tls.ExtensionType.QUIC_TRANSPORT_PARAMETERS,
+                        self._serialize_transport_parameters(),
+                    )
+                ]
 
         # TLS callbacks
         self.tls.alpn_cb = self._alpn_handler
@@ -1872,7 +1883,7 @@ class QuicConnection:
                 tls.Epoch.HANDSHAKE,
                 tls.Epoch.ONE_RTT,
             )
-        )
+            )
         self._cryptos[tls.Epoch.INITIAL] = self._cryptos_initial[self._version]
 
         self._crypto_buffers = {

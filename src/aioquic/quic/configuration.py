@@ -120,6 +120,9 @@ class QuicConfiguration:
     )
     verify_mode: Optional[int] = None
 
+    # MLS toggle
+    use_mls: bool = False
+
     def load_cert_chain(
         self,
         certfile: Union[str, PathLike],
